@@ -23,7 +23,9 @@ const SESSION_CACHE_PATH = `${CONFIG_DIR}/session.json`;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const RESERVATION_BUFFER_MINUTES = 30;
 const DEFAULT_SCHEDULE_DAYS = 14;
+const DEFAULT_LIST_DAYS = 30;
 const DEFAULT_SCHEDULE_MIN_TIME_MINUTES = 8 * 60;
+const RESERVATION_LIST_PAGE_SIZE = 100;
 const RESOURCES = [
 	{ id: "900000013", name: "CAR #1" },
 	{ id: "1200001136", name: "CAR #2" },
@@ -58,6 +60,7 @@ const RESERVATION_QUESTION_CONFIG = [
 
 type CommandOptions =
 	| ConfigOptions
+	| ListOptions
 	| ScheduleOptions
 	| ReserveOptions
 	| VersionOptions;
@@ -68,6 +71,14 @@ type ConfigOptions = {
 
 type VersionOptions = {
 	command: "version";
+};
+
+type ListOptions = {
+	command: "list";
+	from: Date;
+	days: number;
+	json: boolean;
+	showAuth: boolean;
 };
 
 type ScheduleOptions = {
@@ -150,6 +161,29 @@ type ReservationCreateResponse = {
 	Messages?: string[];
 	Errors?: unknown;
 	ModelState?: unknown;
+};
+
+type ReservationListResource = {
+	Id: number;
+	Name: string;
+};
+
+type ReservationListItem = {
+	Id: number;
+	ContactId: number;
+	ContactName: string;
+	StartDate: string;
+	EndDate: string;
+	Status: string;
+	DurationMinutes?: number;
+	Resources?: ReservationListResource[];
+};
+
+type ReservationListResponse = {
+	Items?: ReservationListItem[];
+	TotalItemCount?: number;
+	PageCount?: number;
+	PageNumber?: number;
 };
 
 type ScheduleResponse = {
@@ -856,6 +890,62 @@ async function fetchResourceDetails(jar: CookieJar, resourceId: number) {
 	return resource;
 }
 
+async function fetchReservationList(
+	jar: CookieJar,
+	contactId: number,
+	from: Date,
+	to: Date,
+) {
+	const items: ReservationListItem[] = [];
+	let totalItemCount = 0;
+
+	for (let page = 1; ; page++) {
+		const url = new URL(RESERVATION_API_URL);
+		url.searchParams.set("contactId", String(contactId));
+		url.searchParams.set("from", from.toISOString());
+		url.searchParams.set("maxResults", String(RESERVATION_LIST_PAGE_SIZE));
+		url.searchParams.set("page", String(page));
+		url.searchParams.set("propertyId", "0");
+		url.searchParams.set("sorts", "StartDate asc");
+		url.searchParams.set("to", to.toISOString());
+
+		const response = await fetchWithCookies(jar, url.toString(), {
+			headers: {
+				Accept: "application/json, text/plain, */*",
+				Referer: `${RESERVATION_PAGE_URL}#/list`,
+			},
+		});
+		const text = await response.text();
+
+		if (!response.ok) {
+			throw new ScheduleRequestError(
+				`Reservation list request failed: HTTP ${response.status} ${text.slice(0, 200)}`,
+				isAuthFailureResponse(response, text),
+			);
+		}
+
+		if (!isJsonResponse(response)) {
+			throw new ScheduleRequestError(
+				`Reservation list request did not return JSON: ${text.slice(0, 200)}`,
+				isAuthFailureResponse(response, text),
+			);
+		}
+
+		const result = parseJsonResponse<ReservationListResponse>(
+			text,
+			"reservation list response",
+		);
+		const pageItems = result.Items ?? [];
+		items.push(...pageItems);
+		totalItemCount = result.TotalItemCount ?? items.length;
+
+		if (result.PageCount !== undefined && page >= result.PageCount) break;
+		if (pageItems.length < RESERVATION_LIST_PAGE_SIZE) break;
+	}
+
+	return { items, totalItemCount };
+}
+
 async function createReservation(jar: CookieJar, payload: ReservationPayload) {
 	const xsrfToken = jar.get("TENANT-XSRF-TOKEN");
 	if (!xsrfToken) {
@@ -1191,6 +1281,7 @@ function parseArgs(): CommandOptions {
 	const args = Bun.argv.slice(2);
 
 	if (args[0] === "config") return parseConfigArgs(args.slice(1));
+	if (args[0] === "list") return parseListArgs(args.slice(1));
 	if (args[0] === "reserve") return parseReserveArgs(args.slice(1));
 	if (args[0] === "schedule") return parseScheduleArgs(args.slice(1));
 	if (args[0] === "version") return parseVersionArgs(args.slice(1));
@@ -1222,6 +1313,44 @@ function parseVersionArgs(args: string[]): VersionOptions {
 	}
 
 	return { command: "version" };
+}
+
+function parseListArgs(args: string[]): ListOptions {
+	const options: ListOptions = {
+		command: "list",
+		from: startOfLocalDay(new Date()),
+		days: DEFAULT_LIST_DAYS,
+		json: false,
+		showAuth: false,
+	};
+
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === undefined) continue;
+
+		if (arg === "--json") options.json = true;
+		else if (arg === "--show-auth") options.showAuth = true;
+		else if (arg === "--days")
+			options.days = Number(readArgValue(args, ++i, "--days"));
+		else if (arg.startsWith("--days="))
+			options.days = Number(arg.slice("--days=".length));
+		else if (arg === "--from")
+			options.from = parseFrom(readArgValue(args, ++i, "--from"));
+		else if (arg.startsWith("--from="))
+			options.from = parseFrom(arg.slice("--from=".length));
+		else if (arg === "-h" || arg === "--help") {
+			printUsage();
+			process.exit(0);
+		} else {
+			throw new Error(`Unknown list argument: ${arg}`);
+		}
+	}
+
+	if (!Number.isFinite(options.days) || options.days <= 0) {
+		throw new Error("--days must be a positive number.");
+	}
+
+	return options;
 }
 
 function parseScheduleArgs(args: string[]): ScheduleOptions {
@@ -1588,6 +1717,20 @@ Commands:
     Usage:
       tw-portal config
 
+  list
+    Show the current user's charger reservations, including each reservation's
+    portal status. By default, it starts at local midnight today and shows the
+    next 30 days.
+
+    Usage:
+      tw-portal list [options]
+
+    Options:
+      --from YYYY-MM-DD|ISO       Start date or timestamp.
+      --days 30                   Number of days to list.
+      --json                      Print JSON output.
+      --show-auth                 Print authentication/cache details.
+
   schedule
     Show charger availability. This is the default command when no subcommand
     is provided. By default, it starts at local midnight tomorrow and only shows
@@ -1704,6 +1847,41 @@ function formatText(
 					]),
 				],
 				new Set([1, 2, 3]),
+			),
+		);
+	}
+
+	return lines.join("\n");
+}
+
+function formatListText(
+	result: Awaited<ReturnType<typeof buildListResult>>,
+	showAuth: boolean,
+) {
+	const lines = [
+		`Transwestern charger reservations (${formatDateTime(result.from)} to ${formatDateTime(result.to)})`,
+	];
+
+	appendAuthLines(lines, result, showAuth);
+
+	lines.push("");
+	if (result.reservations.length === 0) {
+		lines.push("No reservations found.");
+	} else {
+		lines.push(
+			formatBorderlessTable(
+				[
+					["Date", "Start Time", "End Time", "Status", "Resource", "ID"],
+					...result.reservations.map((reservation) => [
+						formatDate(reservation.start),
+						formatTime(reservation.start),
+						formatTime(reservation.end),
+						reservation.statusText,
+						formatReservationResources(reservation.resources),
+						String(reservation.id),
+					]),
+				],
+				new Set([1, 2, 5]),
 			),
 		);
 	}
@@ -1863,6 +2041,36 @@ async function buildScheduleResult(options: ScheduleOptions) {
 	};
 }
 
+async function buildListResult(options: ListOptions) {
+	const config = await loadConfig();
+	const from = options.from;
+	const to = new Date(from.getTime() + options.days * 24 * 60 * 60 * 1000);
+	const session = await withAuthenticatedSession(config, async (jar) => {
+		const contactId = await fetchRequestedForContactId(jar);
+		const reservations = await fetchReservationList(jar, contactId, from, to);
+		return { contactId, reservations };
+	});
+
+	return {
+		from: from.toISOString(),
+		to: to.toISOString(),
+		contactId: session.value.contactId,
+		...(options.showAuth
+			? {
+					authSource: session.authSource,
+					cookieNames: session.jar.names(),
+					sessionCachePath: SESSION_CACHE_PATH,
+					sessionTtlHours: SESSION_TTL_MS / 60 / 60 / 1000,
+				}
+			: {}),
+		reservations: session.value.reservations.items.map(serializeReservation),
+		rawCounts: {
+			returned: session.value.reservations.items.length,
+			totalItemCount: session.value.reservations.totalItemCount,
+		},
+	};
+}
+
 async function buildReserveResult(options: ReserveOptions) {
 	const config = await loadConfig();
 	const start = options.start;
@@ -1933,6 +2141,56 @@ function serializeInterval(interval: Interval) {
 	};
 }
 
+function serializeReservation(reservation: ReservationListItem) {
+	const start = new Date(reservation.StartDate);
+	const end = new Date(reservation.EndDate);
+
+	return {
+		id: reservation.Id,
+		contactId: reservation.ContactId,
+		contactName: reservation.ContactName,
+		status: reservation.Status,
+		statusText: formatReservationStatus(reservation.Status),
+		start: start.toISOString(),
+		end: end.toISOString(),
+		startLocal: formatDateTime(start),
+		endLocal: formatDateTime(end),
+		durationMinutes:
+			reservation.DurationMinutes ??
+			Math.round((end.getTime() - start.getTime()) / 60_000),
+		resources: (reservation.Resources ?? []).map((resource) => ({
+			id: resource.Id,
+			name: resource.Name,
+			displayName: formatReservationResourceName(resource),
+		})),
+	};
+}
+
+function formatReservationStatus(status: string) {
+	return (
+		status
+			.replace(/([a-z])([A-Z])/g, "$1 $2")
+			.replaceAll(/[_-]+/g, " ")
+			.trim() || "Unknown"
+	);
+}
+
+function formatReservationResources(
+	resources: ReturnType<typeof serializeReservation>["resources"],
+) {
+	if (resources.length === 0) return "-";
+	return resources.map((resource) => resource.displayName).join(", ");
+}
+
+function formatReservationResourceName(resource: ReservationListResource) {
+	const knownResource = RESOURCES.find(
+		(candidate) => Number(candidate.id) === resource.Id,
+	);
+	if (knownResource) return knownResource.name;
+
+	return resource.Name.replace(/^Car Charging Station Reservation - /i, "");
+}
+
 const dateFormatter = new Intl.DateTimeFormat("en-US", {
 	timeZone: TIME_ZONE,
 	weekday: "short",
@@ -1972,6 +2230,13 @@ try {
 		const config = await promptForConfig();
 		await saveConfig(config);
 		console.log(`Wrote config to ${CONFIG_PATH}`);
+	} else if (options.command === "list") {
+		const result = await buildListResult(options);
+		console.log(
+			options.json
+				? JSON.stringify(result, null, 2)
+				: formatListText(result, options.showAuth),
+		);
 	} else if (options.command === "version") {
 		console.log(formatVersionText(await buildVersionResult()));
 	} else if (options.command === "reserve") {

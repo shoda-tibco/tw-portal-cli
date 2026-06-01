@@ -16,6 +16,8 @@ Download the latest release from the releases page for your OS and platform.
 
 - Run `tw-portal schedule` or just `tw-portal` to see available charging times for the next 14 days that are 2+ hours long and start after 8 a.m. The parameters can be customized with flags, see `tw-portal --help` for details.
 
+- Run `tw-portal list` to see your charger reservations for the next 30 days, including portal status such as reserved, cancelled, or requires approval.
+
 ```
 ❯ tw-portal
 Transwestern charger availability (Fri, May 29 at 12:00 AM CDT to Fri, Jun 12 at 12:00 AM CDT, 120+ minutes, after 8:00 AM)
