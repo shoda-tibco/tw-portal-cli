@@ -26,6 +26,16 @@ const DEFAULT_SCHEDULE_DAYS = 14;
 const DEFAULT_LIST_DAYS = 30;
 const DEFAULT_SCHEDULE_MIN_TIME_MINUTES = 8 * 60;
 const RESERVATION_LIST_PAGE_SIZE = 100;
+const BLOCKING_RESERVATION_STATUSES = new Set([
+	"approved",
+	"confirmed",
+	"pending",
+	"pendingapproval",
+	"requiresapproval",
+	"requested",
+	"reserved",
+	"submitted",
+]);
 const RESOURCES = [
 	{ id: "900000013", name: "CAR #1" },
 	{ id: "1200001136", name: "CAR #2" },
@@ -197,6 +207,12 @@ type Interval = {
 	resourceId?: number;
 	resourceName?: string;
 	kind: "booking" | "unavailable" | "firstCome" | "available";
+	start: Date;
+	end: Date;
+};
+
+type BlockingReservationInterval = {
+	reservation: ReservationListItem;
 	start: Date;
 	end: Date;
 };
@@ -1081,6 +1097,55 @@ function availableIntervalsForResource(
 	}
 
 	return available.filter((interval) => interval.end > interval.start);
+}
+
+function subtractBlockingReservations(
+	interval: Interval,
+	blockingReservations: readonly BlockingReservationInterval[],
+) {
+	const sortedReservations = [...blockingReservations].sort(
+		(a, b) =>
+			a.start.getTime() - b.start.getTime() ||
+			a.end.getTime() - b.end.getTime(),
+	);
+	let remaining = [interval];
+
+	for (const reservation of sortedReservations) {
+		remaining = remaining.flatMap((candidate) =>
+			subtractInterval(candidate, reservation),
+		);
+	}
+
+	return remaining;
+}
+
+function subtractInterval(
+	interval: Interval,
+	blocker: Pick<BlockingReservationInterval, "start" | "end">,
+) {
+	if (blocker.end <= interval.start || blocker.start >= interval.end) {
+		return [interval];
+	}
+
+	const remaining: Interval[] = [];
+	if (blocker.start > interval.start) {
+		remaining.push({
+			...interval,
+			end: minDate(blocker.start, interval.end),
+		});
+	}
+	if (blocker.end < interval.end) {
+		remaining.push({
+			...interval,
+			start: maxDate(blocker.end, interval.start),
+		});
+	}
+
+	return remaining.filter((candidate) => candidate.end > candidate.start);
+}
+
+function intervalsOverlap(aStart: Date, aEnd: Date, bStart: Date, bEnd: Date) {
+	return aStart < bEnd && bStart < aEnd;
 }
 
 function applyReservationBuffer(interval: Interval): Interval {
@@ -1987,15 +2052,49 @@ function appendAuthLines(
 	}
 }
 
+function blockingReservationIntervals(
+	reservations: readonly ReservationListItem[],
+) {
+	return reservations.flatMap((reservation) => {
+		if (!isBlockingReservationStatus(reservation.Status)) return [];
+
+		const start = new Date(reservation.StartDate);
+		const end = new Date(reservation.EndDate);
+		if (
+			Number.isNaN(start.getTime()) ||
+			Number.isNaN(end.getTime()) ||
+			end <= start
+		) {
+			return [];
+		}
+
+		return [{ reservation, start, end }];
+	});
+}
+
+function isBlockingReservationStatus(status: string) {
+	return BLOCKING_RESERVATION_STATUSES.has(normalizeReservationStatus(status));
+}
+
+function normalizeReservationStatus(status: string) {
+	return status.toLowerCase().replaceAll(/[^a-z0-9]+/g, "");
+}
+
 async function buildScheduleResult(options: ScheduleOptions) {
 	const config = await loadConfig();
 	const from = options.from;
 	const to = new Date(from.getTime() + options.days * 24 * 60 * 60 * 1000);
-	const session = await withAuthenticatedSession(config, (jar) =>
-		fetchSchedule(jar, from, to),
-	);
-	const schedule = session.value;
+	const session = await withAuthenticatedSession(config, async (jar) => {
+		const schedule = await fetchSchedule(jar, from, to);
+		const contactId = await fetchRequestedForContactId(jar);
+		const reservations = await fetchReservationList(jar, contactId, from, to);
+		return { schedule, reservations };
+	});
+	const schedule = session.value.schedule;
 	const { bookings, unavailable, firstCome } = intervalsFromSchedule(schedule);
+	const currentReservationIntervals = blockingReservationIntervals(
+		session.value.reservations.items,
+	);
 
 	return {
 		from: from.toISOString(),
@@ -2015,6 +2114,9 @@ async function buildScheduleResult(options: ScheduleOptions) {
 			return {
 				...resource,
 				available: availableIntervalsForResource(schedule, resourceId, from, to)
+					.flatMap((interval) =>
+						subtractBlockingReservations(interval, currentReservationIntervals),
+					)
 					.flatMap((interval) =>
 						applyMinimumTime(interval, options.minTimeMinutes),
 					)
@@ -2080,6 +2182,24 @@ async function buildReserveResult(options: ReserveOptions) {
 
 	const session = await withAuthenticatedSession(config, async (jar) => {
 		const schedule = await fetchSchedule(jar, scheduleFrom, scheduleTo);
+		const requestedForContactId = await fetchRequestedForContactId(jar);
+		const currentReservations = await fetchReservationList(
+			jar,
+			requestedForContactId,
+			scheduleFrom,
+			scheduleTo,
+		);
+		const overlappingReservation = blockingReservationIntervals(
+			currentReservations.items,
+		).find((reservation) =>
+			intervalsOverlap(start, end, reservation.start, reservation.end),
+		);
+		if (overlappingReservation) {
+			throw new Error(
+				`You already have a ${formatReservationStatus(overlappingReservation.reservation.Status)} reservation from ${formatDateTime(overlappingReservation.start)} to ${formatDateTime(overlappingReservation.end)}.`,
+			);
+		}
+
 		const selectedResource = findAvailableResource(schedule, start, end);
 		if (!selectedResource) {
 			throw new Error(
@@ -2087,7 +2207,6 @@ async function buildReserveResult(options: ReserveOptions) {
 			);
 		}
 
-		const requestedForContactId = await fetchRequestedForContactId(jar);
 		const resourceDetails = await fetchResourceDetails(
 			jar,
 			selectedResource.resourceId,

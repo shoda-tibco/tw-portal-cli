@@ -14,7 +14,7 @@ Download the latest release from the releases page for your OS and platform.
 
 - Run `tw-portal config` to save your login credentials and car details. These will be saved to `~/.tw-portal/config.json`.
 
-- Run `tw-portal schedule` or just `tw-portal` to see available charging times for the next 14 days that are 2+ hours long and start after 8 a.m. The parameters can be customized with flags, see `tw-portal --help` for details.
+- Run `tw-portal schedule` or just `tw-portal` to see available charging times for the next 14 days that are 2+ hours long and start after 8 a.m. Confirmed or pending reservations you already have are not shown as available on the other charger. The parameters can be customized with flags, see `tw-portal --help` for details.
 
 - Run `tw-portal list` to see your charger reservations for the next 30 days, including portal status such as reserved, cancelled, or requires approval.
 
