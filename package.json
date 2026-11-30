@@ -1,6 +1,6 @@
 {
 	"name": "tw-portal-cli",
-	"version": "0.1.2",
+	"version": "0.1.3",
 	"description": "CLI for Transwestern charger availability and reservations.",
 	"module": "index.ts",
 	"bin": {
