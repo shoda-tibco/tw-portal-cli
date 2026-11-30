@@ -69,11 +69,20 @@ const RESERVATION_QUESTION_CONFIG = [
 ] as const;
 
 type CommandOptions =
+	| CancelOptions
 	| ConfigOptions
 	| ListOptions
 	| ScheduleOptions
 	| ReserveOptions
 	| VersionOptions;
+
+type CancelOptions = {
+	command: "cancel";
+	id: number;
+	note: string;
+	dryRun: boolean;
+	json: boolean;
+};
 
 type ConfigOptions = {
 	command: "config";
@@ -963,6 +972,23 @@ async function fetchReservationList(
 }
 
 async function createReservation(jar: CookieJar, payload: ReservationPayload) {
+	const result = await postReservation(
+		jar,
+		RESERVATION_API_URL,
+		payload,
+		"#/new/default",
+	);
+	if (!result.EntityID)
+		throw new Error("Reservation response is missing the reservation ID.");
+	return result;
+}
+
+async function postReservation(
+	jar: CookieJar,
+	url: string,
+	payload: object,
+	page: string,
+) {
 	const xsrfToken = jar.get("TENANT-XSRF-TOKEN");
 	if (!xsrfToken) {
 		throw new Error(
@@ -970,12 +996,12 @@ async function createReservation(jar: CookieJar, payload: ReservationPayload) {
 		);
 	}
 
-	const response = await fetchWithCookies(jar, RESERVATION_API_URL, {
+	const response = await fetchWithCookies(jar, url, {
 		method: "POST",
 		headers: {
 			Accept: "application/json, text/plain, */*",
 			"Content-Type": "application/json",
-			Referer: `${RESERVATION_PAGE_URL}#/new/default`,
+			Referer: `${RESERVATION_PAGE_URL}${page}`,
 			"TENANT-XSRF-TOKEN": xsrfToken,
 		},
 		body: JSON.stringify(payload),
@@ -993,7 +1019,7 @@ async function createReservation(jar: CookieJar, payload: ReservationPayload) {
 		text,
 		"reservation response",
 	);
-	if (!result.Success || !result.EntityID) {
+	if (!result.Success) {
 		throw new Error(`Reservation was rejected: ${describeApiError(result)}`);
 	}
 
@@ -1345,6 +1371,7 @@ function localDateParts(date: Date) {
 function parseArgs(): CommandOptions {
 	const args = Bun.argv.slice(2);
 
+	if (args[0] === "cancel") return parseCancelArgs(args.slice(1));
 	if (args[0] === "config") return parseConfigArgs(args.slice(1));
 	if (args[0] === "list") return parseListArgs(args.slice(1));
 	if (args[0] === "reserve") return parseReserveArgs(args.slice(1));
@@ -1354,6 +1381,80 @@ function parseArgs(): CommandOptions {
 		return parseVersionArgs(args.slice(1));
 
 	return parseScheduleArgs(args);
+}
+
+function parseCancelArgs(args: string[]): CancelOptions {
+	let id: number | undefined;
+	let note: string | undefined;
+	let dryRun = false;
+	let json = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i] ?? "";
+		if (arg === "-h" || arg === "--help") {
+			printUsage();
+			process.exit(0);
+		}
+		if (arg === "--dry-run") dryRun = true;
+		else if (arg === "--json") json = true;
+		else if (arg === "--note") {
+			note = readArgValue(args, ++i, arg);
+			if (note.startsWith("--") || note === "-h")
+				throw new Error("--note requires a value.");
+		} else if (arg.startsWith("--note=")) note = arg.slice(7);
+		else if (id === undefined && /^\d+$/.test(arg)) id = Number(arg);
+		else throw new Error(`Unexpected cancel argument: ${arg}`);
+	}
+	if (!id || !Number.isSafeInteger(id))
+		throw new Error(
+			"cancel requires a positive reservation ID from tw-portal list.",
+		);
+	if (!note?.trim()) throw new Error("cancel requires a nonblank --note.");
+	return { command: "cancel", id, note, dryRun, json };
+}
+
+async function cancelReservation(options: CancelOptions) {
+	const url = `${RESERVATION_API_URL}/${options.id}`;
+	const page = `#!/reservation/${options.id}`;
+	const session = await withAuthenticatedSession(
+		await loadConfig(),
+		async (jar) => {
+			const contactId = await fetchRequestedForContactId(jar);
+			const response = await fetchWithCookies(jar, url, {
+				headers: {
+					Accept: "application/json",
+					Referer: RESERVATION_PAGE_URL + page,
+				},
+			});
+			const text = await response.text();
+			if (!response.ok || !isJsonResponse(response))
+				throw new ScheduleRequestError(
+					`Unable to load reservation ${options.id}: HTTP ${response.status}`,
+					isAuthFailureResponse(response, text),
+				);
+			const detail = parseJsonResponse<{
+				Id: number;
+				ContactId: number;
+				IsCancellable: boolean;
+			}>(text, "reservation details");
+			if (detail.Id !== options.id || detail.ContactId !== contactId)
+				throw new Error("Reservation does not belong to the current contact.");
+			if (!detail.IsCancellable)
+				throw new Error(
+					"The portal marks this reservation as ineligible for cancellation.",
+				);
+		},
+	);
+	if (!options.dryRun)
+		await postReservation(
+			session.jar,
+			`${url}/Cancel`,
+			{
+				CancellationNotes: options.note,
+				CancelFutureReservationsInRecurrencePattern: false,
+			},
+			page,
+		);
+	return { reservationId: options.id, dryRun: options.dryRun };
 }
 
 function parseConfigArgs(args: string[]): ConfigOptions {
@@ -1812,6 +1913,10 @@ Commands:
       --min-time 8:00am           Earliest local start time to show each day.
       --json                      Print JSON output.
       --show-auth                 Print authentication/cache details.
+
+  cancel
+    tw-portal cancel <reservation-id> --note "reason" [--dry-run] [--json]
+    Cancel a single reservation by ID from tw-portal list. A dry run checks eligibility.
 
   reserve
     Reserve the first available charger in CAR #1, then CAR #2 order. Use a
@@ -2349,6 +2454,13 @@ try {
 		const config = await promptForConfig();
 		await saveConfig(config);
 		console.log(`Wrote config to ${CONFIG_PATH}`);
+	} else if (options.command === "cancel") {
+		const result = await cancelReservation(options);
+		console.log(
+			options.json
+				? JSON.stringify(result, null, 2)
+				: `${options.dryRun ? "Eligible for cancellation" : "Cancelled reservation"}: ${options.id}`,
+		);
 	} else if (options.command === "list") {
 		const result = await buildListResult(options);
 		console.log(

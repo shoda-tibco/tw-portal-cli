@@ -16,6 +16,8 @@ Download the latest release from the releases page for your OS and platform.
 
 - Run `tw-portal schedule` or just `tw-portal` to see available charging times for the next 14 days that are 2+ hours long and start after 8 a.m. Confirmed or pending reservations you already have are not shown as available on the other charger. The parameters can be customized with flags, see `tw-portal --help` for details.
 
+- Run `tw-portal cancel <reservation-id> --note "schedule change"` to cancel one reservation. A nonblank note is required, including when using `--dry-run` to check eligibility.
+
 - Run `tw-portal list` to see your charger reservations for the next 30 days, including portal status such as reserved, cancelled, or requires approval.
 
 ```
@@ -47,9 +49,7 @@ Thu, Jun 11    12:30 PM   5:00 PM      29686650
 
 This will create a reservation request, and you should get an email confirmation. Next step is to wait for the request to be approved by the building management, which can take a business day or two.
 
-
 See `tw-portal --help` for more details on flags for manual reservations and filtering.
-
 
 ## Building
 
